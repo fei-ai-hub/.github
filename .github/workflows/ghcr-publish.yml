@@ -1,0 +1,179 @@
+name: ghcr-publish
+
+on:
+  workflow_call:
+    inputs:
+      image_name:
+        description: "Image name under ghcr.io/<org>; defaults to the repository name"
+        required: false
+        type: string
+        default: ""
+      context:
+        description: "Docker build context"
+        required: false
+        type: string
+        default: "."
+      dockerfile:
+        description: "Dockerfile path"
+        required: false
+        type: string
+        default: "Dockerfile"
+      platforms:
+        description: "Target platforms"
+        required: false
+        type: string
+        default: "linux/amd64,linux/arm64"
+      visibility:
+        description: "Expected package visibility: public, private, or any"
+        required: false
+        type: string
+        default: "public"
+      version_build_arg:
+        description: "Build arg for the version string; set empty to omit"
+        required: false
+        type: string
+        default: "VERSION"
+      extra_build_args:
+        description: "Additional build args, one KEY=VALUE per line"
+        required: false
+        type: string
+        default: ""
+    outputs:
+      tags:
+        description: "Published image tags"
+        value: ${{ jobs.publish.outputs.tags }}
+      digest:
+        description: "Published manifest digest"
+        value: ${{ jobs.publish.outputs.digest }}
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ghcr-publish-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      tags: ${{ steps.meta.outputs.tags }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4.4.0
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+
+      - name: Resolve image name
+        id: image
+        env:
+          IMAGE_NAME: ${{ inputs.image_name != '' && inputs.image_name || github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          name=$(printf '%s' "$IMAGE_NAME" | tr '[:upper:]' '[:lower:]')
+          if [ -z "$name" ]; then
+            echo "::error::image_name resolved to an empty string"
+            exit 1
+          fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ steps.image.outputs.name }}
+          tags: |
+            type=raw,value=main,enable=${{ github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch }}
+            type=ref,event=tag,enable=${{ github.ref_type == 'tag' }}
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' }}
+          flavor: |
+            latest=false
+          labels: |
+            org.opencontainers.image.title=${{ github.event.repository.name }}
+            org.opencontainers.image.description=${{ github.event.repository.description }}
+
+      - name: Compose build args
+        id: build-args
+        env:
+          VERSION_ARG: ${{ inputs.version_build_arg }}
+          VERSION_VALUE: ${{ github.ref_type == 'tag' && github.ref_name || 'main' }}
+          EXTRA_ARGS: ${{ inputs.extra_build_args }}
+        run: |
+          set -euo pipefail
+          {
+            echo "value<<EOF"
+            if [ -n "$VERSION_ARG" ]; then
+              printf '%s=%s\n' "$VERSION_ARG" "$VERSION_VALUE"
+            fi
+            if [ -n "$EXTRA_ARGS" ]; then
+              printf '%s\n' "$EXTRA_ARGS"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: ${{ inputs.platforms }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: ${{ steps.build-args.outputs.value }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+
+      - name: Verify package visibility
+        if: inputs.visibility != 'any'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ORG: ${{ github.repository_owner }}
+          PKG: ${{ steps.image.outputs.name }}
+          EXPECTED: ${{ inputs.visibility }}
+        run: |
+          set -euo pipefail
+          case "$EXPECTED" in
+            public|private) ;;
+            *)
+              echo "::error::visibility must be public, private, or any"
+              exit 1
+              ;;
+          esac
+
+          pkg_encoded=$(printf '%s' "$PKG" | jq -sRr @uri)
+          visibility=""
+          for i in $(seq 1 20); do
+            if response=$(gh api "/orgs/$ORG/packages/container/$pkg_encoded" 2>&1); then
+              visibility=$(printf '%s' "$response" | jq -r '.visibility // empty')
+              [ -n "$visibility" ] && break
+            fi
+            echo "waiting for package $ORG/$PKG (attempt $i/20)"
+            sleep 3
+          done
+
+          if [ -z "$visibility" ]; then
+            echo "::error::Could not read package $ORG/$PKG after push. Check packages:write permission and package linkage."
+            exit 1
+          fi
+          echo "Package $ORG/$PKG visibility: $visibility (expected: $EXPECTED)"
+          if [ "$visibility" != "$EXPECTED" ]; then
+            echo "::error::Package $ORG/$PKG is $visibility, expected $EXPECTED. Check organization Package Creation policy and that the image was pushed with GITHUB_TOKEN."
+            exit 1
+          fi

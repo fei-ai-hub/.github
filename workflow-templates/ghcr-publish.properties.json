@@ -1,0 +1,6 @@
+{
+  "name": "Publish container image to GHCR",
+  "description": "Build and push a multi-arch image to GHCR with GITHUB_TOKEN, then verify the package visibility.",
+  "iconName": "package",
+  "categories": ["Deployment"]
+}
