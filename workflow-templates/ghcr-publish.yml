@@ -1,17 +1,153 @@
-name: publish
+name: release
 
 on:
   push:
-    branches: [$default-branch]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      release_notes:
+        description: "Optional Release notes markdown starting with '## <repo> <tag>'; used only when creating a new Release"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
-  packages: write
+
+concurrency:
+  group: release-${{ github.repository }}-${{ github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      version: ${{ steps.verify.outputs.version }}
+      sha: ${{ steps.verify.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Verify annotated tag, version files and CI gate
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          # TODO: adjust required jobs to the project's default-branch CI job IDs.
+          REQUIRED_JOBS: test,e2e,browser-e2e
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" != "tag" ] || [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::release workflow must run on a stable tag vMAJOR.MINOR.PATCH, got ref=$GITHUB_REF"
+            exit 1
+          fi
+          git fetch --force --tags origin
+          if ! git ls-remote --tags origin "refs/tags/$VERSION" | grep -q .; then
+            echo "::error::tag $VERSION does not exist on origin"
+            exit 1
+          fi
+          if [ "$(git cat-file -t "refs/tags/$VERSION" 2>/dev/null || true)" != "tag" ]; then
+            echo "::error::tag $VERSION must be an annotated tag"
+            exit 1
+          fi
+          tag_sha=$(git rev-list -n 1 "refs/tags/$VERSION")
+          if [ "$tag_sha" != "$GITHUB_SHA" ]; then
+            echo "::error::tag $VERSION points to $tag_sha, but workflow ref resolved to $GITHUB_SHA"
+            exit 1
+          fi
+          git fetch --no-tags origin "$DEFAULT_BRANCH"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH"; then
+            echo "::error::tag $VERSION commit $GITHUB_SHA is not on $DEFAULT_BRANCH"
+            exit 1
+          fi
+          # TODO: replace/add the project version consistency check (README/Dockerfile/Makefile/compose/docs matching $VERSION).
+          if [ ! -f scripts/check_release_version.py ]; then
+            echo "::error::Add scripts/check_release_version.py or replace this step with the project version consistency check"
+            exit 1
+          fi
+          python3 scripts/check_release_version.py --version "$VERSION"
+          # TODO: replace/add the project default-branch CI push-run gate for this exact commit.
+          if [ ! -f scripts/verify_release_ci.py ]; then
+            echo "::error::Add scripts/verify_release_ci.py or replace this step with the project CI gate check"
+            exit 1
+          fi
+          python3 scripts/verify_release_ci.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --sha "$GITHUB_SHA" \
+            --branch "$DEFAULT_BRANCH" \
+            --workflow .github/workflows/ci.yml \
+            --required-jobs "$REQUIRED_JOBS" \
+            --wait-seconds 1800
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: verify
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Ensure GitHub Release exists
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET_SHA: ${{ needs.verify.outputs.sha }}
+          RELEASE_NOTES_INPUT: ${{ github.event_name == 'workflow_dispatch' && inputs.release_notes || '' }}
+        run: |
+          set -euo pipefail
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            draft=$(gh release view "$VERSION" --json isDraft --jq '.isDraft')
+            prerelease=$(gh release view "$VERSION" --json isPrerelease --jq '.isPrerelease')
+            if [ "$draft" != "false" ] || [ "$prerelease" != "false" ]; then
+              echo "::error::existing Release $VERSION must be non-draft and non-prerelease"
+              exit 1
+            fi
+          else
+            git fetch --force --tags origin
+            if [ -n "$RELEASE_NOTES_INPUT" ]; then
+              printf '%s\n' "$RELEASE_NOTES_INPUT" > /tmp/release-notes.md
+            elif [ -f scripts/generate_release_notes.py ]; then
+              python3 scripts/generate_release_notes.py \
+                --repo "$GITHUB_REPOSITORY" \
+                --version "$VERSION" \
+                --commit "$TARGET_SHA" \
+                --output /tmp/release-notes.md
+            else
+              echo "::error::Add scripts/generate_release_notes.py or pass release_notes via workflow_dispatch --ref $VERSION"
+              exit 1
+            fi
+            first_line=$(head -n 1 /tmp/release-notes.md)
+            if [ "$first_line" != "## ${REPO_NAME} ${VERSION}" ]; then
+              echo "::error::Release notes must start with: ## ${REPO_NAME} ${VERSION}"
+              exit 1
+            fi
+            gh release create "$VERSION" \
+              --title "${REPO_NAME} ${VERSION}" \
+              --notes-file /tmp/release-notes.md \
+              --verify-tag \
+              --latest
+          fi
+
   publish:
+    needs: release
+    permissions:
+      contents: read
+      packages: write
     uses: fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main
     with:
       image_name: ${{ github.event.repository.name }}
