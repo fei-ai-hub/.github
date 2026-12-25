@@ -90,7 +90,7 @@ on:
 fei-ai-hub/.github/.github/workflows/bot-automerge.yml@main
 ```
 
-用于受控的 Review/合并 Bot 自动合并试点。它只对指定 Bot 自己创建的受控 PR 生效，不自动 Approve，不绕过必需 CI、线性历史、force push/删除限制。
+用于受控的 Bot PR 自动合并。PR 作者由 `allowed_pr_authors` 白名单控制：未配置时默认只允许当前 merge bot 自己创建的 PR；配置后允许指定 Bot（如 `fei-ai-hub-coding-bot[bot]`）作为 PR 作者，并由 merge bot（当前为 `fei-ai-hub-review-bot`）执行合并。不自动 Approve，不绕过必需 CI、线性历史、force push/删除限制。
 
 ### 调用方式
 
@@ -116,6 +116,7 @@ jobs:
     with:
       review_bot_app_id: ${{ vars.REVIEW_BOT_APP_ID }}
       required_jobs: test,ui-e2e
+      allowed_pr_authors: fei-ai-hub-coding-bot[bot]
     secrets:
       REVIEW_BOT_PRIVATE_KEY: ${{ secrets.REVIEW_BOT_PRIVATE_KEY }}
 ```
@@ -127,13 +128,15 @@ jobs:
 - Ruleset 的审批豁免仅允许 `fei-ai-hub-review-bot`（pull_request 模式），基础硬门禁不添加 bypass
 - CI 工作流路径为 `.github/workflows/ci.yml`，或通过 `workflow_path` 指定
 - `required_jobs` 必须与 Ruleset 必需检查和 `ci.yml` 中的聚合/必需 job 一致
+- 需要允许 coding-bot 等 Bot 提交的 PR 自动合并时，显式配置 `allowed_pr_authors`；merge bot 的 App 与 Secret 仍用于执行合并
 
 ### 输入
 
 | 输入 | 默认值 | 说明 |
 | --- | --- | --- |
-| `review_bot_app_id` | 必填 | Review/合并 Bot 的 GitHub App ID（推荐读组织 Variable `REVIEW_BOT_APP_ID`） |
+| `review_bot_app_id` | 必填 | 执行合并的 Bot（Review/合并 Bot）的 GitHub App ID（推荐读组织 Variable `REVIEW_BOT_APP_ID`） |
 | `required_jobs` | 必填 | 逗号分隔的必需 CI job 名，例如 `test,ui-e2e` 或 `test,e2e,browser-e2e` |
+| `allowed_pr_authors` | 空 | 逗号分隔的允许 PR 作者登录名；为空时默认仅允许当前 merge bot 自身，例如配置 `fei-ai-hub-coding-bot[bot]` 允许 coding-bot PR |
 | `workflow_path` | `.github/workflows/ci.yml` | 匹配 PR/main CI 运行使用的 workflow 路径 |
 | `extra_sensitive_paths` | 空 | 额外逗号分隔的敏感路径；这些路径的 PR 转人工审批 |
 
@@ -141,12 +144,13 @@ jobs:
 
 ### 自动合并资格
 
-- PR 作者必须是 `fei-ai-hub-review-bot[bot]`；人类 PR 和 `fei-ai-hub-coding-bot` PR 不满足条件
+- PR 作者必须在 `allowed_pr_authors` 白名单中；未配置时仅允许当前 merge bot 自身；人类 PR 和未列入白名单的 Bot PR 不满足条件
 - 同仓库、非 draft、目标默认分支，排除发布 PR 和 `needs-human-approval` 标签 PR
 - PR 自身 CI 与默认分支最新提交 CI 均完成且必需 job 成功；否则等待或转人工
 - PR 分支落后时尝试 `gh pr update-branch --rebase`，失败转人工
-- 全部门禁通过并复核 base/head SHA 后，使用 `GITHUB_TOKEN` 添加 `automerge` 审计标签并调用 API 以 Rebase and merge 合并
+- 全部门禁通过并复核 base/head SHA 后，使用 `GITHUB_TOKEN` 添加 `automerge` 审计标签并调用 merge bot token 以 Rebase and merge 合并
 - 合并前不执行 PR 代码；脚本从受信任的组织 `.github` 仓库 checkout
+- 修改 `.github/workflows/**`、`.github/actions/**` 或发布/自动合并脚本的 PR 始终转人工，不受作者白名单影响
 
 ### 注意
 

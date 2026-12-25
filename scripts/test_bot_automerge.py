@@ -9,6 +9,7 @@ import bot_automerge
 
 REPO = "fei-ai-hub/example"
 BOT = "fei-ai-hub-review-bot[bot]"
+CODING_BOT = "fei-ai-hub-coding-bot[bot]"
 SHA = "a" * 40
 MAIN_SHA = "b" * 40
 
@@ -88,6 +89,34 @@ class StaticPrTest(unittest.TestCase):
     def test_bot_login_check_is_case_insensitive(self):
         decision, _ = bot_automerge.evaluate_static_pr(
             make_pr(user_login=BOT.upper()), BOT, REPO, "main", []
+        )
+        self.assertEqual(decision, "eligible")
+
+    def test_coding_bot_author_allowed_when_configured(self):
+        decision, reason = bot_automerge.evaluate_static_pr(
+            make_pr(user_login=CODING_BOT),
+            (BOT, CODING_BOT),
+            REPO,
+            "main",
+            ["README.md"],
+        )
+        self.assertEqual(decision, "eligible")
+        self.assertEqual(reason, "eligible")
+
+    def test_coding_bot_author_ignored_without_allowlist(self):
+        decision, reason = bot_automerge.evaluate_static_pr(
+            make_pr(user_login=CODING_BOT), BOT, REPO, "main", ["README.md"]
+        )
+        self.assertEqual(decision, "ignore")
+        self.assertIn("not an allowed PR author", reason)
+
+    def test_allowed_pr_authors_case_insensitive(self):
+        decision, _ = bot_automerge.evaluate_static_pr(
+            make_pr(user_login=CODING_BOT.upper()),
+            [BOT, CODING_BOT.upper()],
+            REPO,
+            "main",
+            [],
         )
         self.assertEqual(decision, "eligible")
 
@@ -224,6 +253,20 @@ class StaticPrTest(unittest.TestCase):
             ("test", "ui-e2e", "browser-e2e"),
         )
         self.assertEqual(bot_automerge.parse_csv(""), ())
+
+    def test_resolve_allowed_authors(self):
+        self.assertEqual(
+            bot_automerge.resolve_allowed_authors(BOT, ""),
+            (BOT,),
+        )
+        self.assertEqual(
+            bot_automerge.resolve_allowed_authors(BOT, f" {CODING_BOT}, {BOT} "),
+            (CODING_BOT, BOT),
+        )
+        self.assertEqual(
+            bot_automerge.resolve_allowed_authors(BOT, CODING_BOT),
+            (CODING_BOT,),
+        )
 
 
 class CiEvaluationTest(unittest.TestCase):
