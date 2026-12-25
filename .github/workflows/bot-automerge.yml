@@ -26,6 +26,11 @@ on:
         required: false
         type: string
         default: ""
+      allowed_release_pr_authors:
+        description: "Comma-separated release bot logins allowed to auto-merge valid release PRs; empty disables release PR auto-merge"
+        required: false
+        type: string
+        default: ""
     secrets:
       REVIEW_BOT_PRIVATE_KEY:
         description: "Review/merge bot GitHub App private key"
@@ -73,6 +78,7 @@ jobs:
           CI_WORKFLOW_PATH: ${{ inputs.workflow_path }}
           EXTRA_SENSITIVE_PATHS: ${{ inputs.extra_sensitive_paths }}
           ALLOWED_PR_AUTHORS: ${{ inputs.allowed_pr_authors }}
+          ALLOWED_RELEASE_PR_AUTHORS: ${{ inputs.allowed_release_pr_authors }}
         run: |
           set -euo pipefail
           python3 .org-workflows/scripts/bot_automerge.py \
