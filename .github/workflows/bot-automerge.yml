@@ -1,0 +1,74 @@
+name: bot-automerge
+
+on:
+  workflow_call:
+    inputs:
+      review_bot_app_id:
+        description: "Review/merge bot GitHub App ID"
+        required: true
+        type: string
+      required_jobs:
+        description: "Comma-separated required CI job names"
+        required: true
+        type: string
+      workflow_path:
+        description: "CI workflow path used to select matching runs"
+        required: false
+        type: string
+        default: ".github/workflows/ci.yml"
+      extra_sensitive_paths:
+        description: "Comma-separated additional repository paths requiring human approval"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      REVIEW_BOT_PRIVATE_KEY:
+        description: "Review/merge bot GitHub App private key"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bot-automerge-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  automerge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Checkout trusted automation script
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: fei-ai-hub/.github
+          ref: main
+          path: .org-workflows
+          persist-credentials: false
+
+      - name: Create review bot token
+        id: app-token
+        uses: actions/create-github-app-token@v3.5.0
+        with:
+          app-id: ${{ inputs.review_bot_app_id }}
+          private-key: ${{ secrets.REVIEW_BOT_PRIVATE_KEY }}
+          owner: fei-ai-hub
+          repositories: ${{ github.event.repository.name }}
+
+      - name: Evaluate and merge eligible bot PRs
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          COMMENT_TOKEN: ${{ github.token }}
+          BOT_LOGIN: ${{ steps.app-token.outputs.app-slug }}[bot]
+          REQUIRED_JOBS: ${{ inputs.required_jobs }}
+          CI_WORKFLOW_PATH: ${{ inputs.workflow_path }}
+          EXTRA_SENSITIVE_PATHS: ${{ inputs.extra_sensitive_paths }}
+        run: |
+          set -euo pipefail
+          python3 .org-workflows/scripts/bot_automerge.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --bot-login "$BOT_LOGIN"
