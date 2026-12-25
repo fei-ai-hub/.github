@@ -3,7 +3,7 @@
 
 Used by fei-ai-hub/.github/.github/workflows/bot-automerge.yml. A pull request is auto-merged
 only when all of the following are true:
-- authored by the configured review bot in this repository (not a fork);
+- authored by a login in the configured allowed PR author list (default: the merge bot itself, not a fork);
 - open, non-draft, targets the default branch;
 - is not a release PR and does not touch sensitive paths;
 - is not already marked "needs-human-approval";
@@ -135,19 +135,31 @@ def sensitive_files(paths, extra_sensitive_paths=frozenset()):
     return sorted({path for path in paths if is_sensitive_file(path, extra_sensitive_paths)})
 
 
-def evaluate_static_pr(pr, bot_login, repo, default_branch, changed_files,
+def normalize_allowed_pr_authors(value):
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return (value,) if value else ()
+    return tuple(
+        item for item in value
+        if isinstance(item, str) and item
+    )
+
+
+def evaluate_static_pr(pr, allowed_pr_authors, repo, default_branch, changed_files,
                        extra_sensitive_paths=frozenset()):
     """Return (decision, reason).
 
     decision is one of:
-    - "ignore": not our controlled bot PR, or intentionally excluded (release);
+    - "ignore": not an allowed PR author, or intentionally excluded (release);
     - "manual": must go through human approval (sensitive path);
     - "eligible": may proceed to CI checks.
     """
     user = pr.get("user") or {}
     login = user.get("login") if isinstance(user, dict) else ""
-    if not isinstance(login, str) or not bot_login or login.lower() != bot_login.lower():
-        return "ignore", f"author {login!r} is not the configured bot"
+    allowed = {item.lower() for item in normalize_allowed_pr_authors(allowed_pr_authors)}
+    if not isinstance(login, str) or not login or login.lower() not in allowed:
+        return "ignore", f"author {login!r} is not an allowed PR author"
     if pr.get("draft") is True:
         return "ignore", "PR is draft"
     base = pr.get("base") or {}
@@ -368,7 +380,7 @@ def manual_comment_body(reason):
     return (
         f"{MANUAL_COMMENT_MARKER}\n"
         f"该 bot PR 暂不满足自动合并条件，已转人工 Approve 流程：{reason}\n\n"
-        "自动合并要求：仅指定 bot 创建且不修改敏感路径的受控 PR，"
+        "自动合并要求：仅允许的受控 Bot 作者创建且不修改敏感路径的受控 PR，"
         "PR 自身 CI workflow 全部通过，并且默认分支最新提交的 CI 同时通过；"
         "全部门禁通过后由 workflow 自动添加 `automerge` 标签并以 Rebase and merge 合并。"
         "请人工审查并 Approve 后合并。"
@@ -405,14 +417,14 @@ def merge_pull_request(api, repo, number, head_sha):
     )
 
 
-def evaluate_pull_request(api, comment_api, repo, default_branch, pr, bot_login,
+def evaluate_pull_request(api, comment_api, repo, default_branch, pr, allowed_pr_authors,
                           required_jobs=DEFAULT_REQUIRED_JOBS,
                           workflow_path=DEFAULT_WORKFLOW_PATH,
                           extra_sensitive_paths=frozenset()):
     number = pr.get("number")
     fresh = fetch_pr(api, repo, number)
     decision, reason = evaluate_static_pr(
-        fresh, bot_login, repo, default_branch, [],
+        fresh, allowed_pr_authors, repo, default_branch, [],
         extra_sensitive_paths=extra_sensitive_paths,
     )
     if decision == "ignore":
@@ -421,7 +433,7 @@ def evaluate_pull_request(api, comment_api, repo, default_branch, pr, bot_login,
 
     paths = fetch_pr_files(api, repo, number)
     decision, reason = evaluate_static_pr(
-        fresh, bot_login, repo, default_branch, paths,
+        fresh, allowed_pr_authors, repo, default_branch, paths,
         extra_sensitive_paths=extra_sensitive_paths,
     )
     if decision == "ignore":
@@ -482,7 +494,7 @@ def evaluate_pull_request(api, comment_api, repo, default_branch, pr, bot_login,
         return "waiting", "base or head SHA changed before merge"
 
     decision, reason = evaluate_static_pr(
-        again, bot_login, repo, default_branch, paths,
+        again, allowed_pr_authors, repo, default_branch, paths,
         extra_sensitive_paths=extra_sensitive_paths,
     )
     if decision == "ignore":
@@ -546,7 +558,16 @@ def write_step_summary(lines):
 def parse_args():
     parser = argparse.ArgumentParser(description="Auto-merge eligible bot pull requests")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
-    parser.add_argument("--bot-login", default=os.environ.get("BOT_LOGIN", ""))
+    parser.add_argument(
+        "--bot-login",
+        default=os.environ.get("BOT_LOGIN", ""),
+        help="merge bot login; also default allowed PR author when --allowed-pr-authors is empty",
+    )
+    parser.add_argument(
+        "--allowed-pr-authors",
+        default=os.environ.get("ALLOWED_PR_AUTHORS", ""),
+        help="comma-separated PR author logins allowed for auto-merge; empty defaults to --bot-login",
+    )
     parser.add_argument(
         "--api-url",
         default=os.environ.get("GITHUB_API_URL", "https://api.github.com"),
@@ -586,6 +607,13 @@ def parse_csv(value):
     return tuple(item.strip() for item in (value or "").split(",") if item.strip())
 
 
+def resolve_allowed_authors(bot_login, allowed_pr_authors=""):
+    authors = parse_csv(allowed_pr_authors)
+    if authors:
+        return authors
+    return (bot_login,) if bot_login else ()
+
+
 def main():
     args = parse_args()
     if "/" not in args.repo:
@@ -593,6 +621,10 @@ def main():
         return 2
     if not args.bot_login:
         print("bot-automerge failed: --bot-login is required", file=sys.stderr)
+        return 2
+    allowed_pr_authors = resolve_allowed_authors(args.bot_login, args.allowed_pr_authors)
+    if not allowed_pr_authors:
+        print("bot-automerge failed: --allowed-pr-authors or --bot-login is required", file=sys.stderr)
         return 2
     if not args.token:
         print("bot-automerge failed: GH_TOKEN/--token is required", file=sys.stderr)
@@ -630,7 +662,7 @@ def main():
             continue
         try:
             outcome, reason = evaluate_pull_request(
-                api, comment_api, args.repo, default_branch, pr, args.bot_login,
+                api, comment_api, args.repo, default_branch, pr, allowed_pr_authors,
                 required_jobs=required_jobs,
                 workflow_path=workflow_path,
                 extra_sensitive_paths=extra_sensitive_paths,
