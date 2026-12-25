@@ -147,9 +147,10 @@ jobs:
 ### 自动合并资格
 
 - PR 作者必须在 `allowed_pr_authors` 白名单中（或对于发布 PR，在 `allowed_release_pr_authors` 白名单中）；未配置时仅允许当前 merge bot 自身；人类 PR 和未列入白名单的 Bot PR 不满足条件
+- PR 内所有 commit 的 `author.login` 与 `committer.login` 必须与 PR 作者一致；缺失、无法识别或不一致时转人工（`needs-human-approval`），rebase 更新后与合并前再次校验
 - 合法发布 PR 的额外条件：带 `release` 标签、分支为 `release/vX.Y.Z`、标题为 `chore(release): vX.Y.Z` 且两者版本一致；作者必须在 `allowed_release_pr_authors` 白名单中；其他发布 PR 或格式不完整/版本不一致的发布 PR 不自动合并
 - 同仓库、非 draft、目标默认分支，排除 `needs-human-approval` 标签 PR
-- 敏感路径（`.github/workflows/**`、`.github/actions/**`、发布/自动合并脚本等）对所有作者和发布 PR 始终要求人工审批
+- 敏感路径（`.github/workflows/**`、`.github/actions/**`、发布/自动合并脚本等）对所有作者和发布 PR 始终要求人工审批，不执行 commit 身份自动合并校验；workflow 类 PR 按组织规约由有 `Workflows` 权限的维护者提交/推送、coding-bot 创建 PR 后强制人工 Approve
 - PR 自身 CI 与默认分支最新提交 CI 均完成且必需 job 成功；否则等待或转人工
 - PR 分支落后时尝试 `gh pr update-branch --rebase`，失败转人工
 - 全部门禁通过并复核 base/head SHA 后，使用 `GITHUB_TOKEN` 添加 `automerge` 审计标签并调用 merge bot token 以 Rebase and merge 合并

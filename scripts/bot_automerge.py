@@ -156,6 +156,44 @@ def sensitive_files(paths, extra_sensitive_paths=frozenset()):
     return sorted({path for path in paths if is_sensitive_file(path, extra_sensitive_paths)})
 
 
+def commit_identity_mismatches(commits, expected_login):
+    expected = expected_login.lower() if isinstance(expected_login, str) and expected_login else ""
+    if not commits:
+        return ["no commits found"]
+    mismatches = []
+    for commit in commits:
+        if not isinstance(commit, dict):
+            mismatches.append("invalid commit entry")
+            continue
+        sha = commit.get("sha")
+        short_sha = sha[:12] if isinstance(sha, str) and sha else "unknown"
+        author = commit.get("author") if isinstance(commit.get("author"), dict) else {}
+        committer = commit.get("committer") if isinstance(commit.get("committer"), dict) else {}
+        author_login = author.get("login") if isinstance(author.get("login"), str) else ""
+        committer_login = committer.get("login") if isinstance(committer.get("login"), str) else ""
+        if (
+            not expected
+            or author_login.lower() != expected
+            or committer_login.lower() != expected
+        ):
+            mismatches.append(
+                f"{short_sha}: author={author_login or 'unknown'}, "
+                f"committer={committer_login or 'unknown'}"
+            )
+    return mismatches
+
+
+def evaluate_commit_identities(api, repo, pr):
+    number = pr.get("number")
+    expected_login = (pr.get("user") or {}).get("login")
+    mismatches = commit_identity_mismatches(
+        fetch_pr_commits(api, repo, number), expected_login
+    )
+    if not mismatches:
+        return None
+    return "PR commit author/committer must match PR author: " + "; ".join(mismatches[:3])
+
+
 def normalize_allowed_pr_authors(value):
     if value is None:
         return ()
@@ -312,6 +350,11 @@ def fetch_pr_files(api, repo, number):
         for item in files
         if isinstance(item, dict) and isinstance(item.get("filename"), str)
     ]
+
+
+def fetch_pr_commits(api, repo, number):
+    commits = api.get_paginated(f"/repos/{repo}/pulls/{number}/commits")
+    return [item for item in commits if isinstance(item, dict)]
 
 
 def fetch_workflow_runs(api, repo, event, head_sha, branch=None):
@@ -477,6 +520,11 @@ def evaluate_pull_request(api, comment_api, repo, default_branch, pr, allowed_pr
         mark_manual(api, comment_api, repo, fresh, reason)
         return "manual", reason
 
+    identity_reason = evaluate_commit_identities(api, repo, fresh)
+    if identity_reason:
+        mark_manual(api, comment_api, repo, fresh, identity_reason)
+        return "manual", identity_reason
+
     head_sha = (fresh.get("head") or {}).get("sha")
     if not isinstance(head_sha, str) or not head_sha:
         raise RuntimeError(f"PR #{number} is missing head SHA")
@@ -538,6 +586,11 @@ def evaluate_pull_request(api, comment_api, repo, default_branch, pr, allowed_pr
     if decision == "manual":
         mark_manual(api, comment_api, repo, again, reason)
         return "manual", reason
+
+    identity_reason = evaluate_commit_identities(api, repo, again)
+    if identity_reason:
+        mark_manual(api, comment_api, repo, again, identity_reason)
+        return "manual", identity_reason
 
     if comment_api is None:
         raise RuntimeError(

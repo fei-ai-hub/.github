@@ -62,6 +62,14 @@ def make_release_pr(**overrides):
     return make_pr(**defaults)
 
 
+def make_commit(sha=SHA, author=BOT, committer=BOT):
+    return {
+        "sha": sha,
+        "author": {"login": author} if author else None,
+        "committer": {"login": committer} if committer else None,
+    }
+
+
 def make_run(**overrides):
     run = {
         "id": 100,
@@ -361,6 +369,47 @@ class StaticPrTest(unittest.TestCase):
             ("test", "ui-e2e", "browser-e2e"),
         )
         self.assertEqual(bot_automerge.parse_csv(""), ())
+
+    def test_commit_identity_matches_pr_author(self):
+        self.assertEqual(
+            bot_automerge.commit_identity_mismatches([make_commit()], BOT),
+            [],
+        )
+        self.assertEqual(
+            bot_automerge.commit_identity_mismatches(
+                [make_commit(author=BOT.upper(), committer=BOT.lower())], BOT
+            ),
+            [],
+        )
+
+    def test_commit_identity_author_or_committer_mismatch(self):
+        author_mismatch = bot_automerge.commit_identity_mismatches(
+            [make_commit(author=CODING_BOT, committer=BOT)], BOT
+        )
+        self.assertEqual(len(author_mismatch), 1)
+        self.assertIn("author=fei-ai-hub-coding-bot[bot]", author_mismatch[0])
+
+        committer_mismatch = bot_automerge.commit_identity_mismatches(
+            [make_commit(author=BOT, committer=CODING_BOT)], BOT
+        )
+        self.assertEqual(len(committer_mismatch), 1)
+        self.assertIn("committer=fei-ai-hub-coding-bot[bot]", committer_mismatch[0])
+
+    def test_commit_identity_missing_metadata(self):
+        mismatches = bot_automerge.commit_identity_mismatches(
+            [make_commit(author=None, committer=None)], BOT
+        )
+        self.assertEqual(len(mismatches), 1)
+        self.assertIn("author=unknown", mismatches[0])
+        self.assertIn("committer=unknown", mismatches[0])
+        self.assertEqual(
+            bot_automerge.commit_identity_mismatches([], BOT),
+            ["no commits found"],
+        )
+        self.assertEqual(
+            bot_automerge.commit_identity_mismatches([make_commit()], ""),
+            [f"{SHA[:12]}: author={BOT}, committer={BOT}"],
+        )
 
     def test_resolve_allowed_authors(self):
         self.assertEqual(
