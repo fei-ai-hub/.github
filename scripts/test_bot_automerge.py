@@ -10,6 +10,7 @@ import bot_automerge
 REPO = "fei-ai-hub/example"
 BOT = "fei-ai-hub-review-bot[bot]"
 CODING_BOT = "fei-ai-hub-coding-bot[bot]"
+RELEASE_BOT = "fei-ai-hub-release-bot[bot]"
 SHA = "a" * 40
 MAIN_SHA = "b" * 40
 
@@ -48,6 +49,17 @@ def make_pr(**overrides):
         else:
             pr[key] = value
     return pr
+
+
+def make_release_pr(**overrides):
+    defaults = {
+        "user_login": RELEASE_BOT,
+        "labels": [{"name": "release"}],
+        "head_ref": "release/v0.12.0",
+        "title": "chore(release): v0.12.0",
+    }
+    defaults.update(overrides)
+    return make_pr(**defaults)
 
 
 def make_run(**overrides):
@@ -119,6 +131,102 @@ class StaticPrTest(unittest.TestCase):
             [],
         )
         self.assertEqual(decision, "eligible")
+
+    def test_valid_release_pr_from_allowed_release_bot_is_eligible(self):
+        decision, reason = bot_automerge.evaluate_static_pr(
+            make_release_pr(),
+            BOT,
+            REPO,
+            "main",
+            ["README.md", "Dockerfile", "compose.yaml", "docs/design.md"],
+            allowed_release_pr_authors=(RELEASE_BOT,),
+        )
+        self.assertEqual(decision, "eligible")
+        self.assertEqual(reason, "eligible")
+
+    def test_release_pr_ignored_without_release_author_allowlist(self):
+        decision, reason = bot_automerge.evaluate_static_pr(
+            make_release_pr(),
+            BOT,
+            REPO,
+            "main",
+            ["README.md"],
+        )
+        self.assertEqual(decision, "ignore")
+        self.assertIn("release", reason.lower())
+
+    def test_release_bot_non_release_pr_is_ignored(self):
+        decision, _ = bot_automerge.evaluate_static_pr(
+            make_pr(user_login=RELEASE_BOT),
+            BOT,
+            REPO,
+            "main",
+            ["README.md"],
+            allowed_release_pr_authors=(RELEASE_BOT,),
+        )
+        self.assertEqual(decision, "ignore")
+
+    def test_release_pr_requires_complete_matching_metadata(self):
+        cases = [
+            make_release_pr(labels=[]),
+            make_release_pr(labels=[{"name": "automerge"}]),
+            make_release_pr(head_ref="feature/release"),
+            make_release_pr(title="docs: update"),
+            make_release_pr(title="chore(release): v0.11.0"),
+            make_release_pr(head_ref="release/v0.12.0-rc.1"),
+        ]
+        for pr in cases:
+            with self.subTest(pr=pr):
+                decision, _ = bot_automerge.evaluate_static_pr(
+                    pr,
+                    BOT,
+                    REPO,
+                    "main",
+                    ["README.md"],
+                    allowed_release_pr_authors=(RELEASE_BOT,),
+                )
+                self.assertEqual(decision, "ignore")
+
+    def test_release_pr_with_manual_label_is_ignored(self):
+        decision, _ = bot_automerge.evaluate_static_pr(
+            make_release_pr(
+                labels=[{"name": "release"}, {"name": "needs-human-approval"}]
+            ),
+            BOT,
+            REPO,
+            "main",
+            ["README.md"],
+            allowed_release_pr_authors=(RELEASE_BOT,),
+        )
+        self.assertEqual(decision, "ignore")
+
+    def test_release_pr_sensitive_path_requires_manual_approval(self):
+        decision, reason = bot_automerge.evaluate_static_pr(
+            make_release_pr(),
+            BOT,
+            REPO,
+            "main",
+            ["README.md", ".github/workflows/release.yml"],
+            allowed_release_pr_authors=(RELEASE_BOT,),
+        )
+        self.assertEqual(decision, "manual")
+        self.assertIn(".github/workflows/release.yml", reason)
+
+    def test_valid_release_pr_version(self):
+        self.assertEqual(
+            bot_automerge.valid_release_pr_version(make_release_pr()),
+            "v0.12.0",
+        )
+        self.assertIsNone(
+            bot_automerge.valid_release_pr_version(
+                make_release_pr(title="chore(release): v0.11.0")
+            )
+        )
+        self.assertIsNone(
+            bot_automerge.valid_release_pr_version(
+                make_release_pr(labels=[{"name": "automerge"}])
+            )
+        )
 
     def test_draft_pr_is_ignored(self):
         decision, _ = bot_automerge.evaluate_static_pr(

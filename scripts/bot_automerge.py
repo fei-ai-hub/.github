@@ -3,10 +3,10 @@
 
 Used by fei-ai-hub/.github/.github/workflows/bot-automerge.yml. A pull request is auto-merged
 only when all of the following are true:
-- authored by a login in the configured allowed PR author list (default: the merge bot itself, not a fork);
+- authored by an allowed PR author, or for a valid release PR authored by an allowed release bot (default: the merge bot itself, not a fork);
 - open, non-draft, targets the default branch;
-- is not a release PR and does not touch sensitive paths;
-- is not already marked "needs-human-approval";
+- does not touch sensitive paths;
+- is not marked "needs-human-approval";
 - its latest pull_request run of ci.yml succeeded and required jobs passed;
 - the current default-branch HEAD has a completed successful push ci.yml run
   with required jobs (pending -> wait; failed/missing -> manual approval);
@@ -21,6 +21,7 @@ the merge path always re-verifies every gate.
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.error
@@ -35,6 +36,8 @@ MANUAL_LABEL = "needs-human-approval"
 RELEASE_LABEL = "release"
 RELEASE_BRANCH_PREFIX = "release/"
 RELEASE_TITLE_PREFIX = "chore(release):"
+RELEASE_BRANCH_RE = re.compile(r"^release/(v\d+\.\d+\.\d+)$")
+RELEASE_TITLE_RE = re.compile(r"^chore\(release\): (v\d+\.\d+\.\d+)$")
 SENSITIVE_PREFIXES = (".github/workflows/", ".github/actions/")
 SENSITIVE_PATHS = frozenset(
     {
@@ -121,6 +124,24 @@ def is_release_pr(pr):
     )
 
 
+def valid_release_pr_version(pr):
+    """Return the release version for a complete, matching release PR, else None."""
+    if RELEASE_LABEL not in label_names(pr):
+        return None
+    head = pr.get("head") or {}
+    branch = head.get("ref") if isinstance(head, dict) else ""
+    title = pr.get("title") if isinstance(pr.get("title"), str) else ""
+    if not isinstance(branch, str) or not isinstance(title, str):
+        return None
+    branch_match = RELEASE_BRANCH_RE.fullmatch(branch)
+    title_match = RELEASE_TITLE_RE.fullmatch(title)
+    if not branch_match or not title_match:
+        return None
+    if branch_match.group(1) != title_match.group(1):
+        return None
+    return branch_match.group(1)
+
+
 def is_sensitive_file(filename, extra_sensitive_paths=frozenset()):
     if not isinstance(filename, str) or not filename:
         return False
@@ -147,18 +168,30 @@ def normalize_allowed_pr_authors(value):
 
 
 def evaluate_static_pr(pr, allowed_pr_authors, repo, default_branch, changed_files,
-                       extra_sensitive_paths=frozenset()):
+                       extra_sensitive_paths=frozenset(),
+                       allowed_release_pr_authors=frozenset()):
     """Return (decision, reason).
 
     decision is one of:
-    - "ignore": not an allowed PR author, or intentionally excluded (release);
+    - "ignore": not an allowed PR author/release author, or intentionally excluded;
     - "manual": must go through human approval (sensitive path);
     - "eligible": may proceed to CI checks.
     """
     user = pr.get("user") or {}
     login = user.get("login") if isinstance(user, dict) else ""
     allowed = {item.lower() for item in normalize_allowed_pr_authors(allowed_pr_authors)}
-    if not isinstance(login, str) or not login or login.lower() not in allowed:
+    release_allowed = {
+        item.lower() for item in normalize_allowed_pr_authors(allowed_release_pr_authors)
+    }
+    login_lower = login.lower() if isinstance(login, str) and login else ""
+    if is_release_pr(pr):
+        if (
+            not login_lower
+            or login_lower not in release_allowed
+            or valid_release_pr_version(pr) is None
+        ):
+            return "ignore", "release PRs are excluded from auto-merge unless authored by an allowed release bot with valid release metadata"
+    elif not login_lower or login_lower not in allowed:
         return "ignore", f"author {login!r} is not an allowed PR author"
     if pr.get("draft") is True:
         return "ignore", "PR is draft"
@@ -170,8 +203,6 @@ def evaluate_static_pr(pr, allowed_pr_authors, repo, default_branch, changed_fil
         return "ignore", "PR does not target the default branch of this repository"
     if not isinstance(head, dict) or head_repo != repo:
         return "ignore", "PR head is not in this repository"
-    if is_release_pr(pr):
-        return "ignore", "release PRs are excluded from auto-merge"
     labels = label_names(pr)
     if MANUAL_LABEL in labels:
         return "ignore", f"PR is marked {MANUAL_LABEL!r}"
@@ -420,12 +451,14 @@ def merge_pull_request(api, repo, number, head_sha):
 def evaluate_pull_request(api, comment_api, repo, default_branch, pr, allowed_pr_authors,
                           required_jobs=DEFAULT_REQUIRED_JOBS,
                           workflow_path=DEFAULT_WORKFLOW_PATH,
-                          extra_sensitive_paths=frozenset()):
+                          extra_sensitive_paths=frozenset(),
+                          allowed_release_pr_authors=frozenset()):
     number = pr.get("number")
     fresh = fetch_pr(api, repo, number)
     decision, reason = evaluate_static_pr(
         fresh, allowed_pr_authors, repo, default_branch, [],
         extra_sensitive_paths=extra_sensitive_paths,
+        allowed_release_pr_authors=allowed_release_pr_authors,
     )
     if decision == "ignore":
         print(f"PR #{number}: skipped ({reason})")
@@ -435,6 +468,7 @@ def evaluate_pull_request(api, comment_api, repo, default_branch, pr, allowed_pr
     decision, reason = evaluate_static_pr(
         fresh, allowed_pr_authors, repo, default_branch, paths,
         extra_sensitive_paths=extra_sensitive_paths,
+        allowed_release_pr_authors=allowed_release_pr_authors,
     )
     if decision == "ignore":
         print(f"PR #{number}: skipped ({reason})")
@@ -496,6 +530,7 @@ def evaluate_pull_request(api, comment_api, repo, default_branch, pr, allowed_pr
     decision, reason = evaluate_static_pr(
         again, allowed_pr_authors, repo, default_branch, paths,
         extra_sensitive_paths=extra_sensitive_paths,
+        allowed_release_pr_authors=allowed_release_pr_authors,
     )
     if decision == "ignore":
         print(f"PR #{number}: skipped ({reason})")
@@ -569,6 +604,11 @@ def parse_args():
         help="comma-separated PR author logins allowed for auto-merge; empty defaults to --bot-login",
     )
     parser.add_argument(
+        "--allowed-release-pr-authors",
+        default=os.environ.get("ALLOWED_RELEASE_PR_AUTHORS", ""),
+        help="comma-separated release bot logins allowed to auto-merge valid release PRs",
+    )
+    parser.add_argument(
         "--api-url",
         default=os.environ.get("GITHUB_API_URL", "https://api.github.com"),
     )
@@ -626,6 +666,7 @@ def main():
     if not allowed_pr_authors:
         print("bot-automerge failed: --allowed-pr-authors or --bot-login is required", file=sys.stderr)
         return 2
+    allowed_release_pr_authors = parse_csv(args.allowed_release_pr_authors)
     if not args.token:
         print("bot-automerge failed: GH_TOKEN/--token is required", file=sys.stderr)
         return 2
@@ -666,6 +707,7 @@ def main():
                 required_jobs=required_jobs,
                 workflow_path=workflow_path,
                 extra_sensitive_paths=extra_sensitive_paths,
+                allowed_release_pr_authors=allowed_release_pr_authors,
             )
         except Exception as exc:  # noqa: BLE001 - report and continue with other PRs
             failures.append((number, str(exc)))
